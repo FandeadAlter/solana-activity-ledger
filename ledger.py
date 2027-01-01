@@ -61,6 +61,12 @@ def connect(db_path):
     con = sqlite3.connect(db_path)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    # Earlier versions stored activity for failed transactions. Remove only those
+    # derived rows; transactions retains the original raw JSON, error, and fee.
+    with con:
+        for table in ("programs_touched", "token_transfers", "sol_transfers"):
+            con.execute(f"DELETE FROM {table} WHERE signature IN "
+                        "(SELECT signature FROM transactions WHERE NOT success)")
     return con
 
 def rpc_call(rpc_url, method, params, timeout=30):
@@ -94,11 +100,14 @@ def parse_transaction(wallet, sig_info, tx):
     message = ((tx or {}).get("transaction") or {}).get("message") or {}
     err = meta.get("err", sig_info.get("err"))
     programs, token_xfers, sol_xfers = set(), [], []
-    top = message.get("instructions") or []
-    inner = []
-    for group in meta.get("innerInstructions") or []:
-        inner.extend(group.get("instructions") or [])
-    for ix in list(top) + inner:
+    # Failed transactions roll back: retain their record and fee, but derive no
+    # program rows, token transfers, or SOL transfers from their instructions.
+    instructions = []
+    if not err:
+        instructions = list(message.get("instructions") or [])
+        for group in meta.get("innerInstructions") or []:
+            instructions.extend(group.get("instructions") or [])
+    for ix in instructions:
         pid = ix.get("programId")
         if pid:
             programs.add(pid)
@@ -179,16 +188,39 @@ def ingest(con, rpc_url, address, limit=20, label=None, sleep_s=0.5):
     con.commit()
     return {"signatures_seen": len(sigs), "transactions_stored": stored}
 
+# Fee semantics (explicit, no schema change). Every fee is stored once, in
+# transactions.fee_lamports, next to transactions.success. Reports never show a
+# lumped fee without saying which transactions it covers:
+#   fee_success_lamports = fees of successful transactions only (success = 1)
+#   fee_failed_lamports  = fees of failed transactions only     (success = 0)
+#   fee_total_lamports   = fee_success_lamports + fee_failed_lamports
+# daily_activity reports all three per day. The "fees" report keeps its old name
+# but now covers successful transactions only, so its columns are labelled
+# fee_success_lamports; "failed_fees" is labelled fee_failed_lamports; the new
+# "fee_totals" report shows all three side by side.
+# Daily activity still counts failed transactions so the failure rate remains visible.
 QUERIES = {
     "daily_activity": """SELECT date(block_time,'unixepoch') AS day, COUNT(*) AS txs,
         SUM(success) AS succeeded, COUNT(*)-SUM(success) AS failed,
-        COALESCE(SUM(fee_lamports),0) AS fees_lamports
+        COALESCE(SUM(CASE WHEN success THEN fee_lamports ELSE 0 END),0) AS fee_success_lamports,
+        COALESCE(SUM(CASE WHEN NOT success THEN fee_lamports ELSE 0 END),0) AS fee_failed_lamports,
+        COALESCE(SUM(fee_lamports),0) AS fee_total_lamports
         FROM transactions WHERE wallet_address=? GROUP BY day ORDER BY day DESC""",
     "top_programs": """SELECT p.program_id, COUNT(DISTINCT p.signature) AS txs
         FROM programs_touched p JOIN transactions t ON t.signature=p.signature
         WHERE t.wallet_address=? GROUP BY p.program_id ORDER BY txs DESC LIMIT 10""",
-    "fees": """SELECT COUNT(*) AS txs, COALESCE(SUM(fee_lamports),0) AS total_fees_lamports,
-        COALESCE(AVG(fee_lamports),0) AS avg_fee_lamports FROM transactions WHERE wallet_address=?""",
+    "fees": """SELECT COUNT(*) AS success_txs, COALESCE(SUM(fee_lamports),0) AS fee_success_lamports,
+        COALESCE(AVG(fee_lamports),0) AS avg_fee_success_lamports
+        FROM transactions WHERE wallet_address=? AND success""",
+    "failed_fees": """SELECT COUNT(*) AS failed_txs, COALESCE(SUM(fee_lamports),0) AS fee_failed_lamports,
+        COALESCE(AVG(fee_lamports),0) AS avg_fee_failed_lamports
+        FROM transactions WHERE wallet_address=? AND NOT success""",
+    "fee_totals": """SELECT COUNT(*) AS txs, SUM(success) AS success_txs,
+        COUNT(*)-SUM(success) AS failed_txs,
+        COALESCE(SUM(CASE WHEN success THEN fee_lamports ELSE 0 END),0) AS fee_success_lamports,
+        COALESCE(SUM(CASE WHEN NOT success THEN fee_lamports ELSE 0 END),0) AS fee_failed_lamports,
+        COALESCE(SUM(fee_lamports),0) AS fee_total_lamports
+        FROM transactions WHERE wallet_address=?""",
     "failed": """SELECT COUNT(*) AS failed_txs FROM transactions WHERE wallet_address=? AND success=0""",
     "token_transfers": """SELECT tt.mint, COUNT(*) AS transfers FROM token_transfers tt
         JOIN transactions t ON t.signature=tt.signature WHERE t.wallet_address=?
